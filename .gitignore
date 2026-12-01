@@ -1,0 +1,12 @@
+# personal study data and generated audio
+data/kotoba.db*
+data/audio/
+data/audition/
+data/all-cards.json
+# local environment and logs
+.venv/
+__pycache__/
+*.log
+# never commit keys (keys live in the OS keychain; this is a safety net)
+*.key
+.env

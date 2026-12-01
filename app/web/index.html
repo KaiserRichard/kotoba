@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kotoba V2</title>
+<link rel="stylesheet" href="/web/style.css">
+<script>try { const t = localStorage.getItem("kv2-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+</head>
+<body>
+<div class="app">
+  <header class="topnav">
+    <a class="brand" href="#/lessons">Kotoba</a>
+    <nav>
+      <a href="#/lessons" data-nav="lessons">Lessons</a>
+      <a href="#/review" data-nav="review">Review <span class="badge" id="dueBadge"></span></a>
+      <a href="#/library" data-nav="library">Library</a>
+      <a href="#/journal" data-nav="journal">Daily note</a>
+      <a href="#/settings" data-nav="settings">Settings</a>
+      <button class="btn small ghost" id="themeBtn" title="Light / dark">◐</button>
+    </nav>
+  </header>
+  <main id="view"><div class="sub">Loading…</div></main>
+</div>
+<audio id="player" preload="auto"></audio>
+<script type="module" src="/web/app.js"></script>
+</body>
+</html>

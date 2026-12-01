@@ -1,0 +1,4 @@
+SudachiPy==0.7.0
+sudachidict_core==20261015
+keyring==25.7.0
+pypdf==7.0.0
