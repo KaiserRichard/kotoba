@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 import db
 import importer
 import keys
+import notes
 import recall
 import tts
 
@@ -77,7 +78,16 @@ def lesson_meta(les: str) -> dict | None:
     return json.loads(r["meta"]) if r else None
 
 
+def data_json(name: str) -> dict:
+    f = HERE.parent / "data" / name
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 _KANJI: dict | None = None
+_LEVELS: dict | None = None
 KANJI_CH = re.compile(r"[一-鿿々]")
 
 
@@ -111,17 +121,67 @@ def kanji_index() -> dict:
             e = idx.setdefault(k["k"], {"hv": "", "kun": "", "on": "", "mn": "", "book": None, "words": [], "in_words": []})
             if not e["hv"] and k.get("hv"):
                 e["hv"] = k["hv"]
+    # reference data: N2 books, JLPT level (community list), components of kanji that the N3 book does not teach
+    blank = lambda: {"hv": "", "kun": "", "on": "", "mn": "", "book": None, "words": [], "in_words": []}
+    n2 = data_json("n2.json")
+    for les, ks in n2.get("kanji", {}).items():
+        for k in ks:
+            e = idx.setdefault(k["k"], blank())
+            e.setdefault("n2", les)
+            e["hv"] = e["hv"] or k["hv"]; e["kun"] = e["kun"] or k["kun"]; e["on"] = e["on"] or k["on"]
+            if not e["words"]:
+                e["words"] = k["words"][:6]
+    for k, v in data_json("jlpt.json").get("kanji", {}).items():
+        if v:
+            e = idx.setdefault(k, blank())
+            e["n"], e["en"] = v["n"], ", ".join(v["en"][:3])
+            e["kun"] = e["kun"] or "、".join(v["kun"]); e["on"] = e["on"] or "、".join(v["on"])
+    for k, v in data_json("kanji_parts.json").items():
+        e = idx.setdefault(k, blank())
+        e["hv"] = e["hv"] or v["hv"]; e["en"] = v["en"]; e["parts"] = v["parts"]; e["hook"] = v["hook"]
+    for w in n2.get("vocab", []):   # what this kanji grows into at N2
+        for ch in set(KANJI_CH.findall(w["word"])):
+            e = idx.get(ch)
+            if e is not None and len(e.setdefault("n2words", [])) < 4:
+                e["n2words"].append({"w": w["word"], "r": w["kana"], "vi": w["vi"], "les": w["lesson"]})
     _KANJI = idx
     return idx
 
 
+def word_levels() -> dict:
+    """Where a word is taught: n3 / n2 = first lesson of the owner's books that lists it, jlpt = community JLPT list."""
+    global _LEVELS
+    if _LEVELS is None:
+        n3: dict[str, str] = {}
+        for les, meta in sorted(db.conn().execute("SELECT lesson, meta FROM lesson_meta").fetchall(), key=lambda r: lesson_key(r[0])):
+            for w in json.loads(meta)["vocab"]:
+                n3.setdefault(norm_word(w["word"]), les)
+        n2: dict[str, str] = {}
+        for w in data_json("n2.json").get("vocab", []):
+            n2.setdefault(norm_word(w["word"]), w["lesson"])
+        jl = {norm_word(k): v["n"] for k, v in data_json("jlpt.json").get("words", {}).items() if v and v.get("n")}
+        _LEVELS = {"n3": n3, "n2": n2, "jlpt": jl}
+    return _LEVELS
+
+
+def word_level(word: str) -> dict:
+    k, lv = norm_word(word), word_levels()
+    return {f: lv[f][k] for f in ("n3", "n2", "jlpt") if k in lv[f]}
+
+
 def enrich(les: str) -> dict:
-    """Optional study notes per core card (English idioms, grammar in context, memory hook): data/enrich/<lesson>.json."""
+    """Study notes per core card: data/enrich/<lesson>.json. words (compounds taken apart), focus (interesting pieces of the
+    sentence), chunks, grammar, english, memory. Adds "lv" (N3 book / N2 book / JLPT list) to each word."""
     f = HERE.parent / "data" / "enrich" / f"{les}.json"
     try:
-        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+        d = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
     except (OSError, json.JSONDecodeError):
         return {}
+    d = {k: v for k, v in d.items() if isinstance(v, dict)}   # "_about" is a comment, not a card
+    for card in d.values():
+        for w in card.get("words", []):
+            w["lv"] = word_level(w["w"])
+    return d
 
 
 def audio_source(aid: str) -> dict | None:
@@ -218,20 +278,39 @@ class Handler(BaseHTTPRequestHandler):
                          for w in meta["vocab"]]
                 for w in words:
                     w["known"] = w["key"] in known
+                    w["lv"] = word_level(w["word"])
                 grammar = [g | {"cards": sorted(set(cov["grammar"].get(g["mark"], [])))} for g in meta["grammar"]]
+                n2g = {re.sub(r"[～~\s()（）]", "", one): g["lesson"] for g in data_json("n2.json").get("grammar", []) for one in g["pattern"].split("/")}
+                for g in grammar:
+                    hit = next((n2g[q_] for q_ in (re.sub(r"[～~\s()（）]", "", x) for x in re.split(r"[/／]", norm_word(g["pattern"]))) if q_ in n2g), None)
+                    if hit:
+                        g["n2"] = hit
                 keys_ = [w["key"] for w in words] + [x["key"] for x in cards]
                 mk = recall.marks(keys_)
                 st = {k: recall.status(mk.get(k, {})) for k in keys_}
                 kidx = kanji_index()
                 chars = {ch for w in words for ch in KANJI_CH.findall(w["word"])}
                 chars |= {ch for x in cards for h in x["headwords"] for ch in KANJI_CH.findall(h["word"])}
+                notes_ = enrich(les)
+                chars |= {ch for x in notes_.values() for w in x.get("words", []) for ch in KANJI_CH.findall(w["w"])}
                 ckeys = [x["key"] for x in cards]
                 flash = {r["key"]: r["state"] for r in c.execute(
                     f"SELECT key, state FROM flash_mark WHERE key IN ({','.join('?' * len(ckeys))})", ckeys)} if ckeys else {}
                 return self._send(200, {"lesson": les, "kanji": meta["kanji"], "kanji_book": meta.get("kanji_book", []),
                                         "grammar": grammar, "words": words,
                                         "cards": cards, "recall": st, "steps": recall.STEPS,
-                                        "kmap": {ch: kidx[ch] for ch in chars if ch in kidx}, "flash": flash, "enrich": enrich(les)})
+                                        "kmap": {ch: kidx[ch] for ch in chars if ch in kidx}, "flash": flash, "enrich": notes_})
+
+            if p == "/api/stars":
+                return self._send(200, [r["key"] for r in c.execute("SELECT key FROM star ORDER BY date DESC, key")])
+            if p == "/api/notes":
+                return self._send(200, notes.branches())
+            if p == "/api/notes/get":
+                return self._send(200, notes.get((q.get("b") or [""])[0]))
+            m = re.fullmatch(rf"/api/notes/image/({notes.IMG_RE})", p)
+            if m:
+                f = notes.IMAGES / m.group(1)
+                return self._file(f, cache="max-age=31536000") if f.is_file() else self._send(404, {"error": "no such image"})
 
             if p == "/api/resume":
                 rows = [dict(r) for r in c.execute("SELECT * FROM resume ORDER BY at DESC LIMIT 20")]
@@ -318,10 +397,16 @@ class Handler(BaseHTTPRequestHandler):
                         "recall": [dict(r) for r in c.execute("SELECT * FROM recall ORDER BY key, step")],
                         "practiced": [dict(r) for r in c.execute("SELECT * FROM practiced")],
                         "journal": [dict(r) for r in c.execute("SELECT * FROM journal ORDER BY date")],
+                        "known": [dict(r) for r in c.execute("SELECT * FROM known")],
+                        "flash_mark": [dict(r) for r in c.execute("SELECT * FROM flash_mark")],
+                        "star": [dict(r) for r in c.execute("SELECT * FROM star")],
+                        "notes": [notes.get(b["name"]) for b in notes.branches()],
                         "reading_overrides": [dict(r) for r in c.execute("SELECT * FROM reading_overrides")]}
                 name = f"kotoba-backup-{datetime.now():%Y%m%d-%H%M}.json"
                 return self._send(200, data, extra={"Content-Disposition": f'attachment; filename="{name}"'})
             return self._send(404, {"error": "not found"})
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
         except Exception as e:  # pragma: no cover
             return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
@@ -330,6 +415,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self._same_origin():
             return self._send(403, {"error": "forbidden"})
         p = urlparse(self.path).path
+        if p == "/api/notes/image":   # raw image bytes, not JSON
+            n = int(self.headers.get("Content-Length") or 0)
+            if not str(self.headers.get("Content-Type", "")).startswith("image/") or not 0 < n <= notes.MAX_IMAGE:
+                self.close_connection = True
+                return self._send(400, {"error": "Images can be up to 15 MB."})
+            try:
+                return self._send(200, notes.add_image(self.rfile.read(n)))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
         try:
             b = self._json()
         except (ValueError, json.JSONDecodeError):
@@ -365,6 +459,24 @@ class Handler(BaseHTTPRequestHandler):
                 if state == "ok" and 0 not in recall.marks([key]).get(key, {}):
                     out["recall"] = recall.set_mark(key, 0, True)
                 return self._send(200, out)
+            if p == "/api/star":
+                key = str(b.get("key", ""))
+                if not re.fullmatch(r"c:" + UUID_RE, key):
+                    return self._send(400, {"error": "bad key"})
+                with db.lock():
+                    if b.get("on"):
+                        c.execute("INSERT OR IGNORE INTO star(key, date) VALUES(?,?)", (key, recall.today().isoformat()))
+                    else:
+                        c.execute("DELETE FROM star WHERE key=?", (key,))
+                return self._send(200, {"key": key, "on": bool(b.get("on"))})
+            if p == "/api/notes":
+                return self._send(200, notes.save(b.get("branch"), b.get("text") or "", str(b.get("base") or "")))
+            if p == "/api/notes/new":
+                return self._send(200, notes.create(b.get("branch")))
+            if p == "/api/notes/rename":
+                return self._send(200, notes.rename(b.get("branch"), b.get("to")))
+            if p == "/api/notes/delete":
+                return self._send(200, notes.delete(b.get("branch")))
             if p == "/api/resume":
                 les, arg = str(b.get("lesson", "")), str(b.get("arg", "all"))[:2000]
                 if not re.fullmatch(r"\d+\.\d+", les):
@@ -421,6 +533,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/import/apply":
                 res = importer.apply()
                 res |= importer.import_lessons()
+                global _KANJI, _LEVELS
+                _KANJI = _LEVELS = None
                 return self._send(200, res)
             if p == "/api/pregen":
                 les = str(b.get("lesson") or "")

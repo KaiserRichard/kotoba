@@ -1,5 +1,6 @@
 // Kotoba V2 — single-page client. No build step. Talks only to the local server.
 import { norm } from "./checker.js";
+import { initNotes, notesRoute } from "./notes.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -88,26 +89,40 @@ function keyStatusText(st) {
 }
 const remember = x => { if (x.audio) audioText[x.audio] = { ja: x.plain || "", en: x.en_raw || "" }; };
 
+// ---------------- favourite sentences (★) ----------------
+let STARS = null;   // Set of "c:<uuid>"
+const starBtn = key => `<button class="btn small star${STARS?.has(key) ? " on" : ""}" data-star="${esc(key)}" aria-pressed="${!!STARS?.has(key)}" title="Favourite sentence">${STARS?.has(key) ? "★" : "☆"}</button>`;
+async function toggleStar(key) {
+  const on = !STARS.has(key);
+  await api("/api/star", { key, on });
+  on ? STARS.add(key) : STARS.delete(key);
+  $$(`[data-star="${key}"]`).forEach(b => { b.classList.toggle("on", on); b.textContent = on ? "★" : "☆"; b.setAttribute("aria-pressed", on); });
+  return on;
+}
+const wireStar = root => $$("[data-star]", root).forEach(b => b.onclick = e => { e.preventDefault(); e.stopPropagation(); toggleStar(b.dataset.star).catch(x => toast(x.message)); });
+
 // ---------------- router ----------------
 async function route() {
   keyHandler = null; player.pause();
   const h = location.hash.replace(/^#\/?/, "") || "lessons";
+  notesRoute(h);
   const [name, ...args] = h.split("/");
   const navName = { lesson: "lessons", flash: "lessons", type: args[0] === "review" ? "review" : "lessons", card: "library" }[name] || name;
   $$(".topnav nav a").forEach(a => a.classList.toggle("on", a.dataset.nav === navName));
   window.scrollTo(0, 0);
   try {
     if (!Object.keys(SETTINGS).length) SETTINGS = await api("/api/settings");
+    if (!STARS) STARS = new Set(await api("/api/stars"));
     refreshBadge();
     if (name === "lessons") return await viewLessons();
     // Lesson 5.3 onward (rewritten Core sentences): the Core sentences tab is the flashcard study screen
-    if (name === "lesson" && args[1] === "core" && !lessonBefore(args[0], "5.3")) { localStorage.setItem("kv2-last-lesson", args[0]); return await viewFlash(args[0], "all", true, ["again", "new", "all"].includes(args[2]) ? args[2] : null); }
+    if (name === "lesson" && args[1] === "core" && !lessonBefore(args[0], "5.3")) { localStorage.setItem("kv2-last-lesson", args[0]); return await viewFlash(args[0], "all", true, ["again", "new", "all", "star"].includes(args[2]) ? args[2] : null); }
     if (name === "lesson") return await viewLesson(args[0], args[1] || "summary");
     if (name === "type") return await viewType(args);
     if (name === "flash") return await viewFlash(args[0], args[1]);
     if (name === "review") return await viewReview();
     if (name === "card") return await viewCard(args[0]);
-    if (name === "library") return await viewLibrary();
+    if (name === "library") return await viewLibrary(args[0] === "star");
     if (name === "journal") return await viewJournal(args[0]);
     if (name === "settings") return await viewSettings();
     view.innerHTML = '<div class="sub">Not found.</div>';
@@ -143,6 +158,7 @@ async function viewLessons() {
     <div class="sub" style="margin-bottom:14px">N3 · ${ls.length} lessons</div>
     ${r ? `${continueHtml}
       ${res.slice(1, 4).length ? `<div class="sub" style="margin-bottom:12px">Also: ${res.slice(1, 4).map(x => `<a href="${flashHref(x)}">${esc(x.lesson)} (${esc(nWords(x))}) · ${x.pos}/${x.total}</a>`).join(" · ")}</div>` : ""}` : ""}
+    ${STARS.size ? `<a class="btn block center" style="display:block;text-decoration:none;margin-bottom:6px" href="#/library/star">★ ${STARS.size} favourite sentence${STARS.size > 1 ? "s" : ""}</a>` : ""}
     ${last ? `<a class="btn block center" style="display:block;text-decoration:none;margin-bottom:16px" href="#/lesson/${last}">Open Lesson ${esc(last)} ›</a>` : ""}
     ${chapters.map(ch => `<section class="card"><div class="label">Chapter ${ch}</div><div class="lesson-grid">
       ${ls.filter(l => l.chapter === ch).map(l => `<a class="lesson-btn" href="#/lesson/${l.lesson}">
@@ -346,8 +362,19 @@ function kanjiStatus(k, les) {
     if (d < 0) return { cls: "done", icon: "✅", text: `Target kanji · learned in ${k.book}` };
     return { cls: "later", icon: "🔜", text: `Target kanji later · ${k.book}` };
   }
-  if (k.in_words?.length) return { cls: "vocab", icon: "🟡", text: `Only inside book words (${k.in_words.join(", ")})` };
-  return { cls: "out", icon: "⚪", text: "Not in the Kanji book" };
+  const lv = k.n ? ` · JLPT N${k.n} kanji` : "";
+  if (k.n2) return { cls: "n2", icon: "🔷", text: `N2 Kanji book · Lesson ${k.n2}${k.in_words?.length ? ` (also inside N3 book words, ${k.in_words[0]})` : ""}` };
+  if (k.in_words?.length) return { cls: "vocab", icon: "🟡", text: `Only inside N3 book words (${k.in_words.join(", ")})${lv}` };
+  return { cls: "out", icon: "⚪", text: `Not in your N3 or N2 Kanji book${lv}` };
+}
+// Where a word is taught: your N3 lesson, else your N2 vocabulary book, else the community JLPT list
+function wordLevel(lv, les) {
+  if (!lv) return "";
+  const pill = (cls, t, tip) => ` <span class="pill lv ${cls}" title="${esc(tip)}">${esc(t)}</span>`;
+  if (lv.n3 && lv.n3 !== les) return lcmp(lv.n3, les) < 0 ? pill("n3", `↺ learned in ${lv.n3}`, "In your N3 vocabulary") : pill("n3", `N3 · ${lv.n3}`, "Coming in your N3 vocabulary");
+  if (lv.n3) return "";
+  if (lv.n2) return pill("n2", `N2 book · ${lv.n2}`, "In your N2 vocabulary book");
+  return lv.jlpt ? pill("", `JLPT N${lv.jlpt}`, "Community JLPT list (there is no official one); not in your N3 or N2 vocabulary book") : "";
 }
 // Hán-Việt per kanji of a word: Kanji book first, then the word's own Hán-Việt split by kanji
 function kanjiOf(w, kmap) {
@@ -386,6 +413,7 @@ async function viewFlash(les, arg, embed = false, forceFilter = null) {
     const F = flashOrder(L, picked, skipKnown);
     if (filter === "again") F.list = F.list.filter(f => marks[f.card.key] === "again");
     if (filter === "new") F.list = F.list.filter(f => !marks[f.card.key]);
+    if (filter === "star") F.list = F.list.filter(f => STARS.has(f.card.key));
     return F;
   };
   let F = build(), i = 0, flipped = false, details = false;
@@ -424,7 +452,7 @@ async function viewFlash(les, arg, embed = false, forceFilter = null) {
   const wordRow = (w, f) => {
     const ks = kanjiOf(w, L.kmap || {});
     return `<div class="fword ${w.known ? "known" : ""}">
-      <div class="fw-head"><span class="w">${esc(w.word)}</span>${f.fresh.has(w.key) ? ' <span class="pill new-pill">new</span>' : ""}<span class="kana">${esc(w.kana)}</span></div>
+      <div class="fw-head"><span class="w">${esc(w.word)}</span>${f.fresh.has(w.key) ? ' <span class="pill new-pill">new</span>' : ""}<span class="kana">${esc(w.kana)}</span>${w.lv?.n2 ? ` <span class="pill lv n2" title="Comes back in your N2 vocabulary book">N2 book · ${esc(w.lv.n2)}</span>` : w.lv?.jlpt ? ` <span class="pill lv" title="Level of the word in the community JLPT list">JLPT N${w.lv.jlpt} word</span>` : ""}</div>
       <div class="fw-mean"><b>${esc(w.en || w.vi)}</b>${w.en && w.vi ? ` <span class="sub">· ${esc(w.vi)}</span>` : ""}</div>
       ${ks.length ? `<div class="fw-kanji">${ks.map(x => { const st = kanjiStatus(x.info, les); return `<span class="kchip ${st.cls}" title="${esc(st.text)}"><span class="kc">${esc(x.k)}</span> <span class="hvtext">${esc(x.hv || "?")}</span></span>`; }).join("")}
         ${w.hv && ks.length > 1 ? `<span class="sub hvtext">= ${esc(w.hv)}</span>` : ""}</div>` : ""}
@@ -433,59 +461,79 @@ async function viewFlash(les, arg, embed = false, forceFilter = null) {
   const kanjiCard = (x) => {
     const st = kanjiStatus(x.info, les), k = x.info || {};
     return `<div class="fkanji">
-      <div class="fk-left"><div class="fk-big">${esc(x.k)}</div><div class="hvtag hvtext">${esc(x.hv || "—")}</div></div>
+      <div class="fk-left"><div class="fk-big">${esc(x.k)}</div><div class="hvtag hvtext">${esc(x.hv || k.hv || "—")}</div>${k.en ? `<div class="sub" style="margin-top:4px">${esc(k.en)}</div>` : ""}</div>
       <div class="fk-right">
         <div class="kstat ${st.cls}">${st.icon} ${esc(st.text)}</div>
         ${k.kun || k.on ? `<div class="kread">${k.kun ? `<span class="ktag">訓</span>${esc(k.kun)} ` : ""}${k.on ? `<span class="ktag">音</span>${esc(k.on)}` : ""}</div>` : ""}
         ${k.mn ? `<div class="kmn">💡 ${esc(k.mn)}</div>` : ""}
+        ${!k.mn && k.parts ? partsHtml(k) : ""}
         ${k.words?.length ? `<div class="fk-words">${k.words.map(w => `<span><ruby>${esc(w.w)}<rt>${esc(w.r)}</rt></ruby> <span class="sub">${esc(w.vi)}</span></span>`).join("")}</div>` : ""}
+        ${k.n2words?.length ? `<div class="fk-words n2w"><span class="pill lv n2">N2</span>${k.n2words.map(w => `<span><ruby>${esc(w.w)}<rt>${esc(w.r)}</rt></ruby> <span class="sub">${esc(w.vi)}</span></span>`).join("")}</div>` : ""}
       </div></div>`;
   };
+  // the other kanji of the sentence that no book lesson teaches you: shape only. N5/N4 kanji are skipped.
+  const kanjiMini = (ch) => { const k = L.kmap[ch], st = kanjiStatus(k, les);
+    return `<div class="kmini"><span class="kc">${esc(ch)}</span><div><b class="hvtext">${esc(k.hv || "")}</b> ${esc(k.en || "")} <span class="sub">${st.icon} ${esc(st.text)}</span>${partsHtml(k)}</div></div>`; };
+
+  // shape of a kanji: 猿 = 犭 KHUYỂN animal + 袁 VIÊN (sound エン)
+  const partsHtml = k => `<div class="kparts">${k.parts.map(p => `<span class="kpart"><span class="kc">${esc(p.c)}</span> <span class="hvtext">${esc(p.n)}</span> ${esc(p.en)}${p.role ? ` <i class="sub">${esc(p.role)}</i>` : ""}</span>`).join('<span class="sub">+</span>')}</div><div class="kmn">🧠 ${esc(k.hook)}</div>`;
+  // a compound taken apart: 観光客 = 観 QUAN look at + 光 QUANG the sights + 客 KHÁCH visitor
+  const wordParts = w => `<div class="wpart"><div class="wp-head"><span class="w">${esc(w.w)}</span><span class="kana">${esc(w.r)}</span> <b>${esc(w.en)}</b> <span class="sub hvtext">${esc(w.hv)}</span>${wordLevel(w.lv, les)}</div>
+    <div class="wp-parts">${w.parts.map(p => { const st = kanjiStatus((L.kmap || {})[p.k], les); return `<span class="kchip ${st.cls}" title="${esc(st.text)}"><span class="kc">${esc(p.k)}</span> <span class="hvtext">${esc(p.hv)}</span> <span class="kp-en">${esc(p.en)}</span></span>`; }).join('<span class="sub">+</span>')}</div>
+    ${w.split ? `<div class="wp-tip ja-inline">${mdi(w.split)}</div>` : ""}${w.tip ? `<div class="wp-tip ja-inline">${mdi(w.tip)}</div>` : ""}</div>`;
+  const focusItem = x => `<div class="focus"><div class="ja">${esc(x.ja).replace(/【(.+?)】/g, '<span class="fgroup">$1</span>')}</div><div><b>${esc(x.en)}</b></div><div class="fnote ja-inline">${mdi(x.why)}</div></div>`;
 
   const render = () => {
     keyHandler = mainKeys;   // the end-of-list screen swaps it out
     if (!F.list.length) {
-      view.innerHTML = `${header}<div class="done"><h1>Nothing to show</h1><p class="sub">${filter === "again" ? "No sentence is marked “practise more”." : filter === "new" ? "Every sentence is already marked." : "All these words are marked Known."}</p>
+      view.innerHTML = `${header}<div class="done"><h1>Nothing to show</h1><p class="sub">${filter === "again" ? "No sentence is marked “practise more”." : filter === "new" ? "Every sentence is already marked." : filter === "star" ? "No favourite sentence in this lesson yet. Press S or ☆ on a card." : "All these words are marked Known."}</p>
         <button class="btn" id="fAll">Show all sentences</button></div>`;
       $("#fAll").onclick = () => setFilter("all");
       return;
     }
     const f = F.list[i], c = f.card, N = parseNotes(c.notes_raw), E = (L.enrich || {})[String(c.number)] || {};
-    const gs = gramOf(c.number);
+    const gs = gramOf(c.number), chunks = E.chunks?.length ? E.chunks : N.chunks;
     const kseen = new Set(), kanji = [];
     f.words.forEach(w => kanjiOf(w, L.kmap || {}).forEach(x => { if (!kseen.has(x.k)) { kseen.add(x.k); kanji.push(x); } }));
+    const others = [...new Set((E.words || []).flatMap(w => w.w.match(KANJI_RE) || []))].filter(ch => { const k = (L.kmap || {})[ch]; return !kseen.has(ch) && k && !k.book && k.parts && !(k.n >= 4); });
+    // compounds first; a one-kanji headword with nothing to add is already in "Vocabulary" and "Kanji"
+    const heads = new Set(f.words.map(w => w.word));
+    const apart = (E.words || []).filter(w => w.parts.length > 1 || w.tip || !heads.has(w.w)).sort((x, y) => (y.parts.length > 1) - (x.parts.length > 1));
     const counts = { again: 0, ok: 0 };
     F.list.forEach(x => { const s = marks[x.card.key]; if (s) counts[s]++; });
     view.innerHTML = `${header}
       <div class="row between wrap" style="margin-bottom:8px;gap:8px"><a class="btn small ghost" href="${back}">‹ Back</a>
-        <div class="tabs ftabs"><button data-filter="all" class="${filter === "all" ? "on" : ""}">All</button><button data-filter="again" class="${filter === "again" ? "on" : ""}">🔁 Practise (${Object.values(marks).filter(s => s === "again").length})</button><button data-filter="new" class="${filter === "new" ? "on" : ""}">Not marked</button></div>
+        <div class="tabs ftabs"><button data-filter="all" class="${filter === "all" ? "on" : ""}">All</button><button data-filter="again" class="${filter === "again" ? "on" : ""}">🔁 Practise (${Object.values(marks).filter(s => s === "again").length})</button><button data-filter="new" class="${filter === "new" ? "on" : ""}">Not marked</button><button data-filter="star" class="${filter === "star" ? "on" : ""}">★ (<span id="nStar">${L.cards.filter(x => STARS.has(x.key)).length}</span>)</button></div>
         <span class="sub">${i + 1} / ${F.list.length}</span></div>
       <div class="progress" style="margin-bottom:12px"><i style="width:${100 * (i + 1) / F.list.length}%"></i></div>
-      <section class="card flash" id="fc">
+      <section class="card flash${flipped ? " open" : ""}" id="fc">
         <div class="row between wrap"><span class="sub">Core ${c.number}${f.extra ? " · extra (no new words)" : f.trigger ? ` · for <b>${esc(f.trigger.word)}</b>` : ""} ${markPill(marks[c.key])}</span>
-          <div class="audio"><button class="btn small" id="typeIt" title="Copy-type this sentence (T)">✎ Type it</button>${c.audio ? `<button class="btn small" data-play="ja">▶ <span class="kbd">P</span></button><button class="btn small" data-play="en">▶ English <span class="kbd">E</span></button>` : ""}</div></div>
+          <div class="audio">${starBtn(c.key)}<button class="btn small" id="typeIt" title="Copy-type this sentence (T)">✎ Type it</button>${c.audio ? `<button class="btn small" data-play="ja">▶ <span class="kbd">P</span></button><button class="btn small" data-play="en">▶ English <span class="kbd">E</span></button>` : ""}</div></div>
         <div class="ja flash-ja">${renderJa(c.ja_raw)}</div>
         ${flipped ? `
           <div class="kana" style="margin-top:6px">${esc(c.kana_raw)}</div>
           <div class="m-en" style="margin-top:10px;font-size:17px">${esc(c.en_raw)}</div>
           ${c.vi_raw ? `<div class="m-vi" style="font-size:15px">${esc(c.vi_raw)}</div>` : ""}
           ${f.words.length ? `<div class="fsec"><div class="label">Vocabulary</div>${f.words.map(w => wordRow(w, f)).join("")}</div>` : ""}
-          ${N.chunks.length ? `<div class="fsec"><div class="label">Useful chunks</div><table class="chunks">${N.chunks.map(x => `<tr><td class="ja">${renderJa(x.ja)}</td><td>${esc(x.en)}</td></tr>`).join("")}</table></div>` : ""}
+          ${chunks.length ? `<div class="fsec"><div class="label">Useful chunks</div><table class="chunks">${chunks.map(x => `<tr><td class="ja">${renderJa(x.ja)}</td><td>${esc(x.en)}</td></tr>`).join("")}</table></div>` : ""}
           ${gs.length ? `<div class="fsec"><div class="label">Grammar</div>${gs.map(g => `<div class="ja" style="font-size:16px;line-height:1.6">${g.mark} ${esc(g.pattern)}</div>`).join("")}</div>` : ""}
           ${details ? `
             <div class="fdetails" id="fdet">
-              ${kanji.length ? `<div class="fsec"><div class="label">Kanji · Kanji_N3.pdf</div>${kanji.map(kanjiCard).join("")}
-                <div class="sub kleg">✅ target kanji (learned / this lesson) · 🔜 target kanji later · 🟡 only inside book words · ⚪ not in the book</div></div>` : ""}
-              ${gs.length || E.grammar ? `<div class="fsec"><div class="label">Grammar in this sentence</div>
+              ${E.focus?.length ? `<div class="fsec"><div class="label">🔍 Look closer</div>${E.focus.map(focusItem).join("")}</div>` : ""}
+              ${apart.length ? `<div class="fsec"><div class="label">🧩 Words taken apart</div>${apart.map(wordParts).join("")}</div>` : ""}
+              ${kanji.length ? `<div class="fsec"><div class="label">Kanji of the new words</div>${kanji.map(kanjiCard).join("")}</div>` : ""}
+              ${others.length ? `<div class="fsec"><div class="label">Other kanji worth a look</div>${others.map(kanjiMini).join("")}</div>` : ""}
+              ${kanji.length || others.length ? `<div class="sub kleg">N3 Kanji book: ✅ learned / this lesson · 🔜 later · 🟡 only inside its words &nbsp;|&nbsp; 🔷 N2 Kanji book · ⚪ in neither. JLPT levels are community estimates.</div>` : ""}
+              ${gs.length || (E.grammar && !E.focus?.length) ? `<div class="fsec"><div class="label">Grammar in this sentence</div>
                 ${E.grammar ? `<div class="md fnote">${mdi(E.grammar)}</div>` : ""}
-                ${gs.map(g => `<div class="flash-g"><div class="ja" style="font-size:16px">${g.mark} ${esc(g.pattern)}</div>
+                ${gs.map(g => `<div class="flash-g"><div class="ja" style="font-size:16px">${g.mark} ${esc(g.pattern)}${g.n2 ? ` <span class="pill lv n2">N2 grammar book · ${esc(g.n2)}</span>` : ""}</div>
                   <div class="sub md">${g.intro.filter(x => /Meaning|Structure/.test(x)).map(md).join("<br>")}</div></div>`).join("")}</div>` : ""}
               ${N.point ? `<div class="fsec"><div class="label">💡 Why it works</div><div class="fnote">${mdi(N.point)}</div></div>` : ""}
               ${E.memory ? `<div class="fsec"><div class="label">🧠 Memory hook</div><div class="fnote">${mdi(E.memory)}</div></div>` : ""}
               ${E.english?.length ? `<div class="fsec"><div class="label">🇬🇧 Useful English</div><table class="chunks">${E.english.map(x => `<tr><td><b>${esc(x.phrase)}</b></td><td>${esc(x.note)}</td></tr>`).join("")}</table></div>` : ""}
               ${N.alt ? `<div class="fsec"><div class="label">Also natural / simpler</div><div class="ja" style="font-size:16px;line-height:1.6">${renderJa(N.alt)}</div></div>` : ""}
               ${N.other.length ? `<div class="fsec"><div class="label">Notes</div><ul class="sub" style="padding-left:18px;margin:0">${N.other.map(n => `<li>${mdi(n)}</li>`).join("")}</ul></div>` : ""}
-            </div>` : `<div class="sub" style="margin-top:12px"><span class="kbd">Enter</span> details: kanji (Hán-Việt, Kanji book), grammar, notes</div>`}`
+            </div>` : `<div class="sub" style="margin-top:12px"><span class="kbd">Enter</span> details: sentence structure, words taken apart, kanji, grammar</div>`}`
         : `<div class="sub" style="margin-top:14px">${f.words.map(w => `<span class="${f.fresh.has(w.key) ? "" : "faded"}">${esc(w.word)}</span>`).join(" · ")}</div>`}
       </section>
       <div class="row between wrap" style="margin-top:10px;gap:8px">
@@ -494,14 +542,15 @@ async function viewFlash(les, arg, embed = false, forceFilter = null) {
         <div class="row"><button class="btn small ghost" id="prev" ${i ? "" : "disabled"}>‹ Prev</button><button class="btn small ghost" id="flip">${flipped ? "Hide" : "Show meaning"}</button><button class="btn small primary" id="next">${i + 1 < F.list.length ? "Next ›" : "Finish"}</button></div>
       </div>
       <div class="row between wrap" style="margin-top:8px;gap:8px">
-        <span class="hintbar"><span class="kbd">Space</span>/<span class="kbd">↓</span> meaning · <span class="kbd">Enter</span> details · <span class="kbd">←</span> <span class="kbd">→</span> prev / next · <span class="kbd">P</span> play · <span class="kbd">E</span> English · <span class="kbd">T</span> type it</span>
+        <span class="hintbar"><span class="kbd">Space</span>/<span class="kbd">↓</span> meaning · <span class="kbd">Enter</span> details (again to close) · <span class="kbd">←</span> <span class="kbd">→</span> prev / next · <span class="kbd">P</span> play · <span class="kbd">E</span> English · <span class="kbd">T</span> type it · <span class="kbd">S</span> favourite</span>
         <div class="row" style="gap:10px"><span class="sub">✓ ${counts.ok} · 🔁 ${counts.again}</span>
           <button class="btn small ghost" id="prep" title="Generate Japanese + English audio for the next 10 sentences">Prepare audio (next 10)</button>
           <label class="sub row" style="gap:6px;cursor:pointer"><input type="checkbox" id="skipK" ${skipKnown ? "checked" : ""}> Skip Known words</label>
           ${embed ? `<a class="sub" href="#/lesson/${les}/list">List view</a>` : ""}</div>
       </div>`;
     $$("[data-play]").forEach(b => b.onclick = e => { e.stopPropagation(); play(c.audio, b.dataset.play); });
-    $("#fc").onclick = e => { if (e.target.closest("button, a, ruby")) return; if (!flipped) flipped = true; else if (!details) details = true; else { flipped = false; details = false; } render(); };
+    $("[data-star]").onclick = e => { e.stopPropagation(); star(); };
+    $("#fc").onclick = e => { if (flipped || e.target.closest("button, a, ruby") || String(getSelection())) return; flipped = true; render(); };   // a click only opens; an open card stays open so text can be selected and copied (Space / Enter close it)
     $("#flip").onclick = () => { flipped = !flipped; if (!flipped) details = false; render(); };
     $("#prev").onclick = () => go(-1);
     $("#next").onclick = () => go(1);
@@ -511,8 +560,16 @@ async function viewFlash(les, arg, embed = false, forceFilter = null) {
     $("#typeIt").onclick = e => { e.stopPropagation(); typeIt(); };
     $$("[data-filter]").forEach(b => b.onclick = () => setFilter(b.dataset.filter));
     $("#skipK").onchange = e => { skipKnown = e.target.checked; try { localStorage.setItem("kv2-flash-skipknown", skipKnown ? "1" : "0"); } catch {} F = build(); i = 0; flipped = details = false; render(); };
-    if (details) $("#fdet")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    if (details) $("#fdet")?.scrollIntoView({ block: "start", behavior: "smooth" });
     savePos();
+  };
+  const star = async () => {
+    const c = F.list[i]?.card; if (!c) return;
+    try {
+      const on = await toggleStar(c.key);
+      toast(on ? "★ Added to favourites" : "Removed from favourites", 1400);
+      $("#nStar") && ($("#nStar").textContent = L.cards.filter(x => STARS.has(x.key)).length);
+    } catch (e) { toast(e.message); }
   };
   const setFilter = v => {
     filter = v; try { localStorage.setItem(fKey, v); } catch {}
@@ -581,6 +638,7 @@ async function viewFlash(les, arg, embed = false, forceFilter = null) {
     else if (e.key.toLowerCase() === "p") { const c = F.list[i]?.card; if (c?.audio) play(c.audio); }
     else if (e.key.toLowerCase() === "e") { const c = F.list[i]?.card; if (c?.audio) play(c.audio, "en"); }
     else if (e.key.toLowerCase() === "t") { e.preventDefault(); typeIt(); }
+    else if (e.key.toLowerCase() === "s") { e.preventDefault(); star(); }
   };
   keyHandler = mainKeys;
   render();
@@ -673,15 +731,15 @@ async function viewType(args) {
         <div class="row between wrap" style="margin-bottom:8px">
           <div class="tabs" style="min-width:200px"><button data-m="copy" class="${mode === "copy" ? "on" : ""}">Copy</button><button data-m="recall" class="${mode === "recall" ? "on" : ""}">Recall</button></div>
           ${it.kind !== "word" && it.en_raw ? `<div class="tabs" style="min-width:180px"><button data-lang="ja" class="${en ? "" : "on"}">日本語</button><button data-lang="en" class="${en ? "on" : ""}">English</button></div>` : ""}
-          ${it.audio ? `<div class="audio"><button class="btn small" data-play="ja">▶ <span class="kbd">Ctrl+Space</span></button><button class="btn small" data-play="slow">▶ Slow</button><button class="btn small" data-play="en">▶ English <span class="kbd">Ctrl+Shift+Space</span></button></div>` : ""}
+          ${it.audio ? `<div class="audio">${it.kind === "core" ? starBtn(it.key) : ""}<button class="btn small" data-play="ja">▶ <span class="kbd">Ctrl+Space</span></button><button class="btn small" data-play="slow">▶ Slow</button><button class="btn small" data-play="en">▶ English <span class="kbd">Ctrl+Shift+Space</span></button></div>` : ""}
         </div>
         ${promptFor(it, en)}
         <div class="typeline" id="line" style="margin-top:10px">${toks.map((t, k) => (t.t === "p" || t.t === "l")
           ? `<span class="static">${esc(t.s)}</span>`
           : `<input class="slot${en ? " en" : ""}" data-k="${k}" lang="${en ? "en" : "ja"}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${mode === "copy" ? esc(t.s) : ""}">`).join("")}</div>
         <div class="row between wrap" style="margin-top:10px">
-          <span class="hintbar"><span class="kbd">Space</span> next word · <span class="kbd">Enter</span> check · <span class="kbd">Esc</span> show / hide answer</span>
-          <div class="row"><button class="btn small ghost" id="reveal">${mode === "copy" ? "Hide answer" : "Show answer"}</button><button class="btn small primary" id="check">Check</button></div>
+          <span class="hintbar"><span class="kbd">Space</span> next word · <span class="kbd">Enter</span> check · <span class="kbd">Esc</span> show / hide answer · <span class="kbd">Ctrl+Backspace</span> clear all</span>
+          <div class="row"><button class="btn small ghost" id="clearAll" title="Clear every word (Ctrl+Backspace)">Clear</button><button class="btn small ghost" id="reveal">${mode === "copy" ? "Hide answer" : "Show answer"}</button><button class="btn small primary" id="check">Check</button></div>
         </div>
         <div id="fb" class="sub" style="margin-top:8px;min-height:20px"></div>
         <div id="after" class="hidden" style="margin-top:6px">
@@ -719,9 +777,9 @@ async function viewType(args) {
       if (good === slots.length) {
         solved = true;
         $("#fb").innerHTML = `<span style="color:var(--ok)">Correct.</span> <span class="kbd">Enter</span> next`;
+        if (it.audio) play(it.audio, en ? "en" : "ja", 1, { auto: true });   // read the sentence after a correct answer (never at the start)
         $("#after").classList.remove("hidden");
         wireSteps($("#after"), (k, st) => { it.recall = st; });
-        if (it.audio) play(it.audio, en ? "en" : "ja", 1, { auto: true });
       } else {
         $("#fb").innerHTML = `${good} / ${slots.length} words right — fix the red ones and press <span class="kbd">Enter</span> again.`;
         (slots.find(s => !["ok", "kana"].includes(verdict(s))) || slots[0]).focus();
@@ -741,6 +799,11 @@ async function viewType(args) {
       $("#fb").textContent = hintOn ? (mode === "recall" ? "Answer shown — copy it, then Enter. Esc hides it again." : "") : "Answer hidden — Esc shows it again.";
       (slots.find(s => s === document.activeElement) || slots.find(s => !s.value))?.focus();
     };
+    // wipe every word to type the sentence again (the first-try score stays)
+    const clearAll = () => {
+      slots.forEach(s => { s.value = ""; s.classList.remove("ok", "kana", "bad"); fit(s); });
+      solved = false; $("#fb").textContent = ""; $("#after").classList.add("hidden"); slots[0]?.focus();
+    };
     slots.forEach((inp, idx) => {
       inp.addEventListener("compositionstart", () => composing = true);
       inp.addEventListener("compositionend", () => { composing = false; fit(inp); });
@@ -754,6 +817,7 @@ async function viewType(args) {
       inp.addEventListener("keydown", e => {
         if (e.ctrlKey && e.code === "Space") { e.preventDefault(); play(it.audio, e.shiftKey ? "en" : "ja"); return; }
         if (e.isComposing || composing || e.keyCode === 229) return;   // never act while the IME is converting
+        if (e.ctrlKey && e.key === "Backspace") { e.preventDefault(); clearAll(); return; }
         if (e.key === " " || e.code === "Space") { e.preventDefault(); mark(inp); slots[idx + 1]?.focus(); return; }
         if (e.key === "Enter") { e.preventDefault(); solved ? next() : check(); return; }
         if (e.key === "Backspace" && !inp.value && idx > 0) { e.preventDefault(); slots[idx - 1].focus(); return; }
@@ -762,13 +826,15 @@ async function viewType(args) {
     });
     $("#check").onclick = () => solved ? next() : check();
     $("#reveal").onclick = reveal;
+    $("#clearAll").onclick = clearAll;
+    wireStar(view);
     keyHandler = e => {
       if (inField(e)) return;
-      if (e.key === "Enter" && solved) { e.preventDefault(); next(); }
+      if (e.key === "Enter" && solved && e.target.tagName !== "BUTTON") { e.preventDefault(); next(); }
+      if (e.ctrlKey && e.key === "Backspace") { e.preventDefault(); clearAll(); }
       if (e.ctrlKey && e.code === "Space") { e.preventDefault(); play(it.audio, e.shiftKey ? "en" : "ja"); }
     };
-    slots[0]?.focus();
-    if (mode === "recall" && it.audio && it.kind !== "word" && !en) play(it.audio, "ja", 1, { auto: true });
+    slots[0]?.focus();   // audio never starts by itself here: ▶ or Ctrl+Space plays it
   }
   show();
 }
@@ -810,7 +876,7 @@ async function viewCard(uuid) {
       <details style="margin-top:6px"><summary>Vietnamese &amp; notes</summary><div class="vi" style="margin-top:4px">${esc(c.vi_raw)}</div>
         <ul class="sub" style="padding-left:18px;margin:6px 0 0">${c.notes_raw.map(n => `<li>${renderJa(n.replace(/^- /, ""))}</li>`).join("")}</ul></details>
       <div class="audio" style="margin-top:10px"><button class="btn small" data-play="ja">▶ Japanese</button><button class="btn small" data-play="slow">▶ Slow</button><button class="btn small" data-play="en">▶ English</button>
-        <a class="btn small primary" href="#/type/core/${c.lesson}/${idx}">Copy-type this sentence</a></div>
+        ${starBtn(c.key)}<a class="btn small primary" href="#/type/core/${c.lesson}/${idx}">Copy-type this sentence</a></div>
     </section>
     <section class="card">
       <div class="label">Active recall</div>
@@ -831,30 +897,35 @@ async function viewCard(uuid) {
     $$("#steps input").forEach(cb => cb.onchange = async () => { drawSteps(await api("/api/recall", { key: c.key, step: Number(cb.dataset.step), on: cb.checked })); refreshBadge(); });
   };
   drawSteps(c.recall);
+  wireStar(view);
   $$("[data-play]").forEach(b => b.onclick = () => play(uuid, b.dataset.play === "en" ? "en" : "ja", b.dataset.play === "slow" ? 0.75 : 1));
   $("#ovrSave").onclick = async () => { await api("/api/reading-override", { card: uuid, tts_text: $("#ovr").value }); toast("Saved — new audio on next play."); };
   if ($("#ovrDel")) $("#ovrDel").onclick = async () => { await api("/api/reading-override", { card: uuid, tts_text: "" }); route(); };
 }
 
 // ---------------- Library (search all core sentences) ----------------
-let LIB = { q: "", lesson: "" };
-async function viewLibrary() {
+let LIB = { q: "", lesson: "", star: false };
+async function viewLibrary(starOnly = false) {
+  if (starOnly) LIB = { q: "", lesson: "", star: true };
   const cards = await api("/api/cards");
   const lessons = [...new Set(cards.map(c => c.lesson))];
   view.innerHTML = `
     <h1 style="margin:0 0 10px">Library</h1>
     <div class="row" style="gap:8px;margin-bottom:10px"><input id="q" type="search" placeholder="Search Japanese, kana, English, Vietnamese…" value="${esc(LIB.q)}">
-      <select id="lesson" style="max-width:140px"><option value="">All lessons</option>${lessons.map(l => `<option ${LIB.lesson === l ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      <select id="lesson" style="max-width:140px"><option value="">All lessons</option>${lessons.map(l => `<option ${LIB.lesson === l ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <label class="row sub" style="gap:6px;white-space:nowrap;cursor:pointer"><input type="checkbox" id="onlyStar" ${LIB.star ? "checked" : ""}> ★ only</label></div>
     <div class="sub" id="count"></div><div id="list"></div>`;
   const draw = () => {
     const q = LIB.q.trim().toLowerCase();
-    const cs = cards.filter(c => (!LIB.lesson || c.lesson === LIB.lesson) &&
+    const cs = cards.filter(c => (!LIB.lesson || c.lesson === LIB.lesson) && (!LIB.star || STARS.has(`c:${c.uuid}`)) &&
       (!q || [c.ja_raw.replace(/\*\*/g, ""), c.kana_raw, c.en_raw, c.vi_raw, (c.headwords || []).map(h => h.word).join(" ")].join(" ").toLowerCase().includes(q)));
     $("#count").textContent = cs.length + " sentences";
-    $("#list").innerHTML = cs.slice(0, 150).map(c => `<a class="card list-item" href="#/card/${c.uuid}"><div class="row between"><span class="sub">${c.lesson} · Core ${c.number} · ${hw(c)}</span><span class="pill">${c.recall}</span></div>
-      <div class="ja" style="font-size:17px">${renderJa(c.ja_raw)}</div><div class="sub">${esc(c.en_raw)}</div></a>`).join("") || '<div class="sub">No match.</div>';
+    $("#list").innerHTML = cs.slice(0, 150).map(c => `<a class="card list-item" href="#/card/${c.uuid}"><div class="row between"><span class="sub">${c.lesson} · Core ${c.number} · ${hw(c)}</span><span class="row"><span class="pill">${c.recall}</span>${starBtn(`c:${c.uuid}`)}</span></div>
+      <div class="ja" style="font-size:17px">${renderJa(c.ja_raw)}</div><div class="sub">${esc(c.en_raw)}</div></a>`).join("") || `<div class="sub">${LIB.star && !STARS.size ? "No favourites yet. Press ☆ on a sentence (S on a flashcard)." : "No match."}</div>`;
+    wireStar($("#list"));
   };
   $("#q").oninput = e => { LIB.q = e.target.value; draw(); };
+  $("#onlyStar").onchange = e => { LIB.star = e.target.checked; draw(); };
   $("#lesson").onchange = e => { LIB.lesson = e.target.value; draw(); };
   draw();
 }
@@ -959,4 +1030,5 @@ async function viewSettings() {
   };
 }
 
+initNotes();
 route();

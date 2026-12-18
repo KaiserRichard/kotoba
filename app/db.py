@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS journal (
 CREATE TABLE IF NOT EXISTS known (key TEXT PRIMARY KEY, date TEXT);  -- words the owner marked as learned (struck through)
 -- Flashcard self-rating of a core sentence: 'again' (needs more practice) or 'ok' (understood). key = "c:<card uuid>"
 CREATE TABLE IF NOT EXISTS flash_mark (key TEXT PRIMARY KEY, state TEXT NOT NULL, date TEXT NOT NULL);
+-- Favourite sentences (★). key = "c:<card uuid>"
+CREATE TABLE IF NOT EXISTS star (key TEXT PRIMARY KEY, date TEXT NOT NULL);
 -- Where a flashcard session stopped, to resume with "Continue". k = "<lesson>/<arg>"
 CREATE TABLE IF NOT EXISTS resume (k TEXT PRIMARY KEY, lesson TEXT NOT NULL, arg TEXT NOT NULL, number INTEGER,
   pos INTEGER, total INTEGER, at TEXT NOT NULL);

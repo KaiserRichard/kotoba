@@ -10,3 +10,8 @@ __pycache__/
 # never commit keys (keys live in the OS keychain; this is a safety net)
 *.key
 .env
+# personal notebook, book-derived data and the generated widget file (contains lesson words)
+data/notes/
+data/enrich/
+data/*.json
+widget/Kotoba.js
